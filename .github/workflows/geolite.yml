@@ -20,10 +20,47 @@ concurrency:
 jobs:
   qualify:
     outputs:
-      publish: ${{ vars.GEOIP_PUBLICATION_ENABLED == 'true' && vars.GEOIP_RETENTION_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.publish) && 'true' || 'false' }}
+      publish: ${{ steps.publication.outputs.publish }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Explain publication decision
+        id: publication
+        env:
+          DEFAULT_BRANCH: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          ACQUIRE_ENABLED: ${{ vars.GEOIP_ACQUIRE_ENABLED == 'true' }}
+          PUBLICATION_ENABLED: ${{ vars.GEOIP_PUBLICATION_ENABLED == 'true' }}
+          RETENTION_ENABLED: ${{ vars.GEOIP_RETENTION_ENABLED == 'true' }}
+          MANUAL_PUBLISH: ${{ inputs.publish == true }}
+        run: |
+          reasons=()
+          [[ "$DEFAULT_BRANCH" == true ]] || reasons+=('Run is outside the default branch.')
+          [[ "$ACQUIRE_ENABLED" == true ]] || reasons+=('Repository variable GEOIP_ACQUIRE_ENABLED must be true.')
+          [[ "$PUBLICATION_ENABLED" == true ]] || reasons+=('Repository variable GEOIP_PUBLICATION_ENABLED must be true.')
+          [[ "$RETENTION_ENABLED" == true ]] || reasons+=('Repository variable GEOIP_RETENTION_ENABLED must be true.')
+          [[ "$GITHUB_EVENT_NAME" == schedule || "$MANUAL_PUBLISH" == true ]] || reasons+=('Manual input publish was false.')
+
+          publish=false
+          mode=internal
+          if [[ "$DEFAULT_BRANCH" != true || "$ACQUIRE_ENABLED" != true ]]; then
+            mode=none
+          fi
+          if (( ${#reasons[@]} == 0 )); then
+            publish=true
+            mode=public
+          fi
+          printf 'publish=%s\n' "$publish" >> "$GITHUB_OUTPUT"
+          {
+            printf '### Dataset publication\n\n'
+            printf 'Trigger `%s` with manual input `publish=%s`.\n\n' "$GITHUB_EVENT_NAME" "$MANUAL_PUBLISH"
+            printf 'Publication output `%s`. Selected build mode `%s`.\n\n' "$publish" "$mode"
+            if [[ "$publish" == true ]]; then
+              printf 'Publication enabled for this run, pending complete public export validation.\n'
+            else
+              printf 'Publication skipped for the following reasons.\n\n'
+              printf -- '- %s\n' "${reasons[@]}"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

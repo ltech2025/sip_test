@@ -43,7 +43,7 @@ The builder inherits label evidence from the effective ASN prefix. When permitte
 
 ## GitHub Actions
 
-The workflow runs daily at 04:23 UTC and supports manual dispatch. The tests and build use GitHub-hosted `ubuntu-24.04` runners and Rust 1.100.0. Repository Actions policy must allow the pinned `actions/checkout` action. Use the `geoip-release` environment for the two MaxMind secrets and configure the three flags as repository variables under **Settings > Secrets and variables > Actions > Variables**.
+The workflow runs daily at 04:23 UTC and supports manual dispatch. The tests and build use GitHub-hosted `ubuntu-24.04` runners and Rust 1.100.0. Repository Actions policy must allow the pinned `actions/checkout` action. Use the `geoip-release` environment for the two MaxMind secrets. Set the three flags as repository variables under **Settings > Secrets and variables > Actions > Variables**. The publication decision runs before the dataset job enters `geoip-release`, so copies of these variables in that environment have no effect on the decision.
 
 | Configuration | Where to set it | Purpose |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ The qualification job uses `contents: read`. The dataset and retirement jobs use
 
 To qualify with real data, set `GEOIP_ACQUIRE_ENABLED=true` and `GEOIP_PUBLICATION_ENABLED=false`, then dispatch **Build STREAMERA GeoIP** on `main` with **publish** cleared. The run acquires, builds, and validates the dataset in private runner storage and deletes the working copies. A required GeoLite2 acquisition or validation failure stops the release path.
 
-To enable automatic releases, confirm that the [MaxMind terms](SOURCES.md#maxmind) applicable to the account cover the six downloadable files, the intended recipients and the GitHub distribution channel. Configure the two secrets, then set `GEOIP_ACQUIRE_ENABLED=true` and `GEOIP_RETENTION_ENABLED=true`. Set `GEOIP_PUBLICATION_ENABLED=true` after those conditions are met. The next daily run builds and publishes the GeoLite2-only profile when all checks pass. To publish on demand, dispatch on the default branch and select **publish**. GitHub asset SHA-256 digests are checked if the generation already exists.
+To enable automatic releases, confirm that the [MaxMind terms](SOURCES.md#maxmind) applicable to the account cover the six downloadable files, the intended recipients and the GitHub distribution channel. Configure the two secrets, then set `GEOIP_ACQUIRE_ENABLED=true` and `GEOIP_RETENTION_ENABLED=true`. Set `GEOIP_PUBLICATION_ENABLED=true` after those conditions are met. The next daily run builds and publishes the GeoLite2-only profile when all checks pass. To publish on demand, dispatch on the default branch and select **publish**. The workflow summary records the manual input and the publication decision, including the reason for a skip. GitHub asset SHA-256 digests are checked if the generation already exists.
 
 The retention job runs independently on the daily schedule even if a build fails or publication is disabled. The 21-day threshold removes older managed releases while keeping the newest complete, usable release. Publication requires the three upstream editions to be at most seven days old. Each release is stamped with a use deadline of 30 days after the oldest included GeoLite2 build date. The daily sweep withdraws releases due within one day, including the last release and drafts that hold data.
 
