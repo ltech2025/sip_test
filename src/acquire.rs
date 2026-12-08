@@ -10,13 +10,13 @@ use flate2::read::GzDecoder;
 use reqwest::{
     Url,
     blocking::{Client, Response},
-    redirect::Policy,
+    redirect::Policy as RedirectPolicy,
 };
 use streamera_geoip_format::{MAX_MMDB, open_mmdb, sha256};
 
 use crate::{
     build::{EDITIONS, fresh_path, write},
-    enrichment::{Config, MAX_SUPPLEMENT, feeds},
+    enrichment::{MAX_SUPPLEMENT, Policy, feeds},
 };
 
 const MAX_ARCHIVE: usize = 128 * 1024 * 1024;
@@ -25,13 +25,7 @@ const MAXMIND: &str = "download.maxmind.com";
 const STORAGE: &str =
     "mm-prod-geoip-databases.a2649acb697e2c09b632799562c076f2.r2.cloudflarestorage.com";
 
-pub(crate) fn acquire(destination: &Path, config: Config) -> Result<()> {
-    for source in config.sources.keys() {
-        ensure!(
-            feeds(*source).iter().all(|feed| feed.url.is_some()),
-            "source {source:?} requires separately authorized local input"
-        );
-    }
+pub(crate) fn acquire(destination: &Path, policy: Policy) -> Result<()> {
     let credentials = Credentials::load()?;
     let (destination, stage) = fresh_path(destination)?;
     install_tls_provider();
@@ -39,7 +33,7 @@ pub(crate) fn acquire(destination: &Path, config: Config) -> Result<()> {
         .https_only(true)
         .no_proxy()
         .referer(false)
-        .redirect(Policy::none())
+        .redirect(RedirectPolicy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(180))
         .user_agent("STREAMERA-GeoIP-Builder/0.1")
@@ -66,20 +60,29 @@ pub(crate) fn acquire(destination: &Path, config: Config) -> Result<()> {
         let bytes = extract(&archive, name).with_context(|| format!("extract {edition}"))?;
         open_mmdb(&bytes, edition)?;
         write(&stage.path().join(name), &bytes)?;
+        eprintln!("{edition}: verified provider SHA-256 and extracted MMDB");
     }
-    if !config.sources.is_empty() {
+    let supplements = policy.automatic_supplements();
+    if !supplements.is_empty() {
         let path = stage.path().join("enrichment");
         fs::create_dir(&path)?;
-        for source in config.sources.keys() {
-            for feed in feeds(*source) {
-                let url = feed.url.context("source requires authorized local input")?;
-                let response = client
+        for &source in supplements {
+            for feed in feeds(source) {
+                let Some(url) = feed.url else {
+                    continue;
+                };
+                let download = client
                     .get(url)
+                    .timeout(Duration::from_secs(30))
                     .send()
-                    .map_err(|_| anyhow::anyhow!("supplementary HTTPS request failed"))?;
-                let bytes = receive(response, MAX_SUPPLEMENT)
-                    .with_context(|| format!("download {source:?}"))?;
-                write(&path.join(feed.file), &bytes)?;
+                    .map_err(|_| anyhow::anyhow!("supplementary HTTPS request failed"))
+                    .and_then(|response| receive(response, MAX_SUPPLEMENT));
+                match download {
+                    Ok(bytes) => write(&path.join(feed.file), &bytes)?,
+                    Err(error) => eprintln!(
+                        "Warning: could not acquire optional source {source:?}: {error:#}"
+                    ),
+                }
             }
         }
     }

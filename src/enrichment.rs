@@ -14,48 +14,68 @@ use streamera_geoip_format::{
     valid_label,
 };
 
-const MAX_CONFIG: usize = 32 * 1024;
 pub(crate) const MAX_SUPPLEMENT: usize = 128 * 1024 * 1024;
 const MAX_WHOIS_UNCOMPRESSED: u64 = 1024 * 1024 * 1024;
 const MAX_LINE: u64 = 64 * 1024;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Grant {
-    pub(crate) authorization: String,
-    pub(crate) distribution: Distribution,
+const PUBLIC_POLICY: &str = "streamera-geolite-public-policy-v1";
+const AUTOMATIC_SOURCES: &[Source] = &[Source::ApnicDelegated, Source::AfrinicDelegated];
+const LOCAL_SOURCES: &[Source] = &[
+    Source::RipeAsnames,
+    Source::RipeDelegated,
+    Source::ArinDelegated,
+    Source::ApnicDelegated,
+    Source::LacnicDelegated,
+    Source::AfrinicDelegated,
+    Source::Peeringdb,
+    Source::RipeWhois,
+    Source::ApnicWhois,
+    Source::AfrinicWhois,
+    Source::VerifiedIsp,
+];
+
+#[derive(Clone, Copy)]
+pub(crate) enum Policy {
+    Internal,
+    Public,
+    LocalEnrichment,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Config {
-    pub(crate) geolite: Option<Grant>,
-    pub(crate) sources: BTreeMap<Source, Grant>,
-}
-
-impl Config {
-    pub(crate) fn load(path: Option<&Path>) -> Result<Self> {
-        let Some(path) = path else {
-            return Ok(Self::default());
-        };
-        let config: Self = serde_json::from_slice(&read_file(path, MAX_CONFIG)?)
-            .context("decode source configuration")?;
-        ensure!(
-            !config.sources.contains_key(&Source::Geolite2Asn),
-            "use the geolite grant for GeoLite2"
-        );
-        for grant in config.geolite.iter().chain(config.sources.values()) {
-            ensure!(
-                (1..=128).contains(&grant.authorization.len())
-                    && grant
-                        .authorization
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)),
-                "invalid source authorization reference"
-            );
+impl Policy {
+    pub(crate) fn automatic_supplements(self) -> &'static [Source] {
+        match self {
+            Self::Internal => AUTOMATIC_SOURCES,
+            Self::Public | Self::LocalEnrichment => &[],
         }
-        Ok(config)
     }
+
+    fn supplements(self) -> &'static [Source] {
+        match self {
+            Self::LocalEnrichment => LOCAL_SOURCES,
+            _ => self.automatic_supplements(),
+        }
+    }
+
+    fn geolite(self, sha256: String) -> SourceEvidence {
+        let (authorization, distribution) = match self {
+            Self::Internal | Self::LocalEnrichment => {
+                ("maxmind-geolite-eula-internal", Distribution::Internal)
+            }
+            Self::Public => (PUBLIC_POLICY, Distribution::Public),
+        };
+        SourceEvidence {
+            sha256,
+            authorization: authorization.into(),
+            distribution,
+        }
+    }
+}
+
+pub(crate) fn permits_public(sources: &BTreeMap<Source, SourceEvidence>) -> bool {
+    sources.len() == 1
+        && sources.get(&Source::Geolite2Asn).is_some_and(|evidence| {
+            evidence.distribution == Distribution::Public && evidence.authorization == PUBLIC_POLICY
+        })
 }
 
 pub(crate) struct Feed {
@@ -153,64 +173,106 @@ pub(crate) struct Enrichment {
 impl Enrichment {
     pub(crate) fn load(
         root: &Path,
-        config: Config,
+        policy: Policy,
         asns: &BTreeSet<u32>,
         asn_digest: String,
     ) -> Result<Self> {
         let mut state = Self::default();
-        let geolite = config.geolite.unwrap_or(Grant {
-            authorization: "operator-supplied-internal".into(),
-            distribution: Distribution::Internal,
-        });
-        state.sources.insert(
-            Source::Geolite2Asn,
-            SourceEvidence {
-                sha256: asn_digest,
-                authorization: geolite.authorization,
-                distribution: geolite.distribution,
-            },
-        );
-        for (source, grant) in config.sources {
-            let inputs = feeds(source);
-            let mut digests = Vec::new();
-            let mut whois = Whois::default();
-            for feed in inputs {
-                let bytes = read_file(&root.join("enrichment").join(feed.file), MAX_SUPPLEMENT)
-                    .with_context(|| format!("read authorized source {:?}", source))?;
-                digests.push((feed.file, sha256(&bytes)));
-                match source {
-                    Source::RipeAsnames => state.asnames(&bytes, asns)?,
-                    Source::RipeDelegated
-                    | Source::ArinDelegated
-                    | Source::ApnicDelegated
-                    | Source::LacnicDelegated
-                    | Source::AfrinicDelegated => state.delegated(source, &bytes, asns)?,
-                    Source::Peeringdb => state.peeringdb(&bytes, asns)?,
-                    Source::RipeWhois | Source::ApnicWhois | Source::AfrinicWhois => {
-                        whois.read(&bytes, asns)?
+        state
+            .sources
+            .insert(Source::Geolite2Asn, policy.geolite(asn_digest));
+
+        for &source in policy.supplements() {
+            match Self::load_source(&root.join("enrichment"), source, asns) {
+                Ok(supplement) => {
+                    if AUTOMATIC_SOURCES.contains(&source) {
+                        eprintln!(
+                            "Optional source {source:?}: matched {} ASNs",
+                            supplement.metadata.len()
+                        );
                     }
-                    Source::VerifiedIsp => state.verified(&bytes)?,
-                    Source::Geolite2Asn => bail!("unexpected supplementary ASN source"),
+                    state.merge(supplement)?;
                 }
+                Err(error) => eprintln!("Warning: skipping optional source {source:?}: {error:#}"),
             }
-            for (asn, domain) in whois.domains() {
-                set(
-                    &mut state.metadata.entry(asn).or_default().domain,
-                    source,
-                    domain,
-                    domain_rank,
-                )?;
-            }
-            state.sources.insert(
-                source,
-                SourceEvidence {
-                    sha256: sha256(&serde_json::to_vec(&digests)?),
-                    authorization: grant.authorization,
-                    distribution: grant.distribution,
-                },
-            );
         }
         Ok(state)
+    }
+
+    fn load_source(root: &Path, source: Source, asns: &BTreeSet<u32>) -> Result<Self> {
+        let mut state = Self::default();
+        let mut digests = Vec::new();
+        let mut whois = Whois::default();
+        for feed in feeds(source) {
+            let bytes = read_file(&root.join(feed.file), MAX_SUPPLEMENT)
+                .with_context(|| format!("read {}", feed.file))?;
+            digests.push((feed.file, sha256(&bytes)));
+            match source {
+                Source::RipeAsnames => state.asnames(&bytes, asns)?,
+                Source::RipeDelegated
+                | Source::ArinDelegated
+                | Source::ApnicDelegated
+                | Source::LacnicDelegated
+                | Source::AfrinicDelegated => state.delegated(source, &bytes, asns)?,
+                Source::Peeringdb => state.peeringdb(&bytes, asns)?,
+                Source::RipeWhois | Source::ApnicWhois | Source::AfrinicWhois => {
+                    whois.read(&bytes, asns)?
+                }
+                Source::VerifiedIsp => state.verified(&bytes)?,
+                Source::Geolite2Asn => bail!("unexpected supplementary ASN source"),
+            }
+        }
+        for (asn, domain) in whois.domains() {
+            set(
+                &mut state.metadata.entry(asn).or_default().domain,
+                source,
+                domain,
+                domain_rank,
+            )?;
+        }
+        let authorization = match source {
+            Source::ApnicDelegated => "apnic-delegated-conditions-of-use",
+            Source::AfrinicDelegated => "afrinic-delegated-conditions-of-use",
+            _ => "operator-supplied-internal",
+        };
+        state.sources.insert(
+            source,
+            SourceEvidence {
+                sha256: sha256(&serde_json::to_vec(&digests)?),
+                authorization: authorization.into(),
+                distribution: Distribution::Internal,
+            },
+        );
+        Ok(state)
+    }
+
+    fn merge(&mut self, supplement: Self) -> Result<()> {
+        for (asn, row) in supplement.metadata {
+            let current = self.metadata.entry(asn).or_default();
+            for (target, fact, rank) in [
+                (
+                    &mut current.organization,
+                    row.organization,
+                    organization_rank as fn(Source) -> u8,
+                ),
+                (
+                    &mut current.registration_country,
+                    row.registration_country,
+                    country_rank,
+                ),
+                (&mut current.domain, row.domain, domain_rank),
+            ] {
+                if let Some(fact) = fact {
+                    set(target, fact.source, fact.value, rank)?;
+                }
+            }
+            if row.network_type.is_some() {
+                current.network_type = row.network_type;
+            }
+        }
+        self.verified.extend(supplement.verified);
+        self.sources.extend(supplement.sources);
+        Ok(())
     }
 
     fn asnames(&mut self, bytes: &[u8], asns: &BTreeSet<u32>) -> Result<()> {
@@ -273,27 +335,47 @@ impl Enrichment {
             Source::AfrinicDelegated => "afrinic",
             _ => unreachable!("delegated reader source"),
         };
-        for line in std::str::from_utf8(bytes)?.lines() {
+        let body = std::str::from_utf8(bytes)?;
+        let mut lines = body
+            .lines()
+            .filter(|line| !line.trim().is_empty() && !line.starts_with('#'));
+        let header = lines.next().context("missing delegated data header")?;
+        let mut header = header.split('|');
+        let (version, origin) = (header.next(), header.next());
+        ensure!(
+            matches!(version, Some("2" | "2.3")) && origin == Some(registry),
+            "invalid delegated data header"
+        );
+        let expected: usize = header
+            .nth(1)
+            .context("missing delegated record count")?
+            .parse()?;
+        let mut records = 0;
+        for line in lines {
+            if line.ends_with("|summary") {
+                continue;
+            }
             let mut fields = line.split('|');
             let [
                 Some(origin),
                 Some(country),
-                Some("asn"),
+                Some(kind),
                 Some(start),
                 Some(count),
-                _,
+                Some(_),
                 Some(status),
             ] = std::array::from_fn(|_| fields.next())
             else {
-                continue;
+                bail!("incomplete delegated data row");
             };
-            if !matches!(status, "allocated" | "assigned") {
+            ensure!(
+                origin == registry && matches!(kind, "asn" | "ipv4" | "ipv6"),
+                "delegated data contains an unexpected registry or resource type"
+            );
+            records += 1;
+            if kind != "asn" || !matches!(status, "allocated" | "assigned") {
                 continue;
             }
-            ensure!(
-                origin == registry,
-                "delegated data contains an unexpected registry"
-            );
             let code = country.to_ascii_uppercase();
             if !valid_country(&code) {
                 continue;
@@ -312,6 +394,10 @@ impl Enrichment {
                 )?;
             }
         }
+        ensure!(
+            records == expected && records != 0,
+            "incomplete delegated data"
+        );
         Ok(())
     }
 

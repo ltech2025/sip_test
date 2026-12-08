@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use ipnet::IpNet;
 use maxminddb::{Reader, WithinOptions};
 use mmdb_writer::{MetadataPointers, Writer};
 use streamera_geoip_format::{
@@ -15,7 +16,7 @@ use streamera_geoip_format::{
     verify_export,
 };
 
-use crate::enrichment::{Config, Enrichment};
+use crate::enrichment::{Enrichment, Policy};
 
 pub(crate) const EDITIONS: [(&str, &str); 3] = [
     ("GeoLite2-Country", COUNTRY_DB),
@@ -29,7 +30,7 @@ struct AsnSummary {
     organization: Option<String>,
 }
 
-pub(crate) fn build(input: &Path, output_root: &Path, config: Config) -> Result<String> {
+pub(crate) fn build(input: &Path, output_root: &Path, policy: Policy) -> Result<String> {
     require_directory(input)?;
     require_directory(output_root)?;
     let stage = private_stage(output_root, ".geoip-build-")?;
@@ -43,7 +44,21 @@ pub(crate) fn build(input: &Path, output_root: &Path, config: Config) -> Result<
     let asn = open_mmdb(&bytes, "GeoLite2-ASN")?;
     let summary = summarize(&asn)?;
     let numbers: BTreeSet<_> = summary.keys().copied().collect();
-    let enrichment = Enrichment::load(input, config, &numbers, sha256(&bytes))?;
+    let mut enrichment = Enrichment::load(input, policy, &numbers, sha256(&bytes))?;
+    for &(network, _) in &enrichment.verified {
+        if verified_segments(&asn, network)?
+            .next()
+            .transpose()?
+            .is_none()
+        {
+            eprintln!(
+                "Warning: skipping optional source VerifiedIsp: {network} is outside GeoLite2 ASN coverage"
+            );
+            enrichment.verified.clear();
+            enrichment.sources.remove(&Source::VerifiedIsp);
+            break;
+        }
+    }
 
     let mut writer = new_writer(ISP_TYPE, asn.metadata().build_time()?);
     let mut stats = [0u64; 4];
@@ -89,23 +104,8 @@ pub(crate) fn build(input: &Path, output_root: &Path, config: Config) -> Result<
         )?;
     }
     for (network, label) in &enrichment.verified {
-        let mut matched = false;
-        for found in asn.within(network.to_string().parse()?, WithinOptions::default())? {
-            let found = found?;
-            let parent = prefix(&found)?;
-            let Some(number) = found
-                .decode::<Asn>()?
-                .and_then(|record| record.autonomous_system_number)
-            else {
-                continue;
-            };
-            let overlap = if parent.contains(network) {
-                *network
-            } else if network.contains(&parent) {
-                parent
-            } else {
-                continue;
-            };
+        for segment in verified_segments(&asn, *network)? {
+            let (overlap, number) = segment?;
             writer.insert(
                 overlap,
                 &Isp {
@@ -115,17 +115,12 @@ pub(crate) fn build(input: &Path, output_root: &Path, config: Config) -> Result<
                     source: Source::VerifiedIsp,
                 },
             )?;
-            matched = true;
             stats[3] += 1;
             ensure!(
                 stats[3] <= MAX_NETWORKS as u64,
                 "verified ISP overlay exceeds network limit"
             );
         }
-        ensure!(
-            matched,
-            "verified ISP prefix is outside GeoLite2 ASN coverage"
-        );
     }
     let isp_path = stage.path().join(ISP_DB);
     let mut isp = BufWriter::new(File::create_new(isp_path)?);
@@ -174,6 +169,34 @@ pub(crate) fn build(input: &Path, output_root: &Path, config: Config) -> Result<
         stats[0], stats[1], stats[2], stats[3]
     );
     Ok(manifest.generation)
+}
+
+fn verified_segments<'a>(
+    reader: &'a Reader<&'a [u8]>,
+    network: IpNet,
+) -> Result<impl Iterator<Item = Result<(IpNet, u32)>> + 'a> {
+    let entries = reader.within(network.to_string().parse()?, WithinOptions::default())?;
+    Ok(entries.filter_map(move |entry| {
+        let segment = || -> Result<Option<(IpNet, u32)>> {
+            let found = entry?;
+            let parent = prefix(&found)?;
+            let Some(asn) = found
+                .decode::<Asn>()?
+                .and_then(|record| record.autonomous_system_number)
+            else {
+                return Ok(None);
+            };
+            let overlap = if parent.contains(&network) {
+                network
+            } else if network.contains(&parent) {
+                parent
+            } else {
+                return Ok(None);
+            };
+            Ok(Some((overlap, asn)))
+        };
+        segment().transpose()
+    }))
 }
 
 fn summarize(asn: &Reader<&[u8]>) -> Result<BTreeMap<u32, AsnSummary>> {

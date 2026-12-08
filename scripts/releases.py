@@ -85,7 +85,7 @@ def matches(release, directory):
     return asset_inventory(release) == expected
 
 
-def retirement(releases, now, source_limit=None):
+def retirement(releases, now):
     cutoff = now - RETENTION
     expiry_cutoff = now + RETIREMENT_LEAD
     candidates = []
@@ -96,9 +96,6 @@ def retirement(releases, now, source_limit=None):
         if not TAG.fullmatch(tag) or release.get("name") != tag:
             continue
         deadline = use_until(release)
-        if source_limit is not None and source_limit <= expiry_cutoff:
-            withdraw.append(tag)
-            continue
         if deadline is None:
             missing_deadlines.append(tag)
             continue
@@ -115,34 +112,37 @@ def retirement(releases, now, source_limit=None):
     return withdraw, missing_deadlines
 
 
-def publish(repo, releases, directory, commit, now, source_limit=None):
+def publish(repo, releases, directory, commit, now):
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     tag = "geoip-" + manifest["generation"]
     if not TAG.fullmatch(tag) or directory.name != manifest["generation"]:
         raise SystemExit("Invalid generation identity.")
     if not upstream_current(manifest, now):
         raise SystemExit("A required upstream edition is outside the publication freshness window.")
-    max_geolite_deadline = min(upstream_build_dates(manifest)) + MAX_GEOLITE_USE_AGE
-    deadline = min(max_geolite_deadline, source_limit) if source_limit is not None else max_geolite_deadline
-    if deadline <= now + RETIREMENT_LEAD:
-        raise SystemExit("The data use deadline leaves no safe window for scheduled retirement.")
+    deadline = min(upstream_build_dates(manifest)) + MAX_GEOLITE_USE_AGE
     current = next((release for release in releases if release["tag_name"] == tag), None)
     if current:
         if current["draft"] or not matches(current, directory):
             raise SystemExit("Existing release inventory differs or is still a draft.")
         existing_limit = use_until(current)
-        if existing_limit is None or not now + RETIREMENT_LEAD < existing_limit <= max_geolite_deadline:
+        if existing_limit is None or not now + RETIREMENT_LEAD < existing_limit <= deadline:
             raise SystemExit("Existing release has no valid data use deadline.")
         print(f"Generation {tag} already has the complete validated inventory.")
         return
-    notes = f"See manifest.json and the repository dataset attribution.\n\n{USE_UNTIL}{deadline.strftime(UTC_FORMAT)}"
+    notes = (
+        "This product includes GeoLite Data created by MaxMind, available from https://www.maxmind.com.\n\n"
+        "The Country, City and ASN databases are unchanged. The ISP database and ASN catalogue "
+        "are derived from GeoLite2 ASN. See the [data terms and attribution]"
+        f"(https://github.com/{repo}/blob/{commit}/SOURCES.md) and the source digests in manifest.json.\n\n"
+        f"{USE_UNTIL}{deadline.strftime(UTC_FORMAT)}"
+    )
     gh("release", "create", tag, "--repo", repo, "--target", commit, "--title", tag,
        "--notes", notes, "--latest",
        *(str(directory / name) for name in ASSETS))
 
 
-def retire(repo, releases, now, source_limit=None):
-    tags, missing_deadlines = retirement(releases, now, source_limit)
+def retire(repo, releases, now):
+    tags, missing_deadlines = retirement(releases, now)
     drafts = {release["tag_name"] for release in releases if release["draft"]}
     failed = []
     for tag in tags:
@@ -164,26 +164,13 @@ def main():
     sub.add_parser("retire")
     args = parser.parse_args()
     repo = os.environ["GITHUB_REPOSITORY"]
-    configured_limit = os.environ.get("GEOIP_PUBLIC_USE_UNTIL")
-    invalid_limit = False
-    try:
-        source_limit = parse_utc(configured_limit) if configured_limit else None
-    except ValueError:
-        message = "GEOIP_PUBLIC_USE_UNTIL must be a UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)."
-        if args.action == "publish":
-            raise SystemExit(message) from None
-        print(message, file=sys.stderr)
-        source_limit = None
-        invalid_limit = True
     pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
     releases = [release for page in pages for release in page]
     now = datetime.now(timezone.utc)
     if args.action == "publish":
-        publish(repo, releases, args.verified_directory, os.environ["GITHUB_SHA"], now, source_limit)
-    else:
-        clean = retire(repo, releases, now, source_limit)
-        if invalid_limit or not clean:
-            raise SystemExit("Resolve the reported retention errors.")
+        publish(repo, releases, args.verified_directory, os.environ["GITHUB_SHA"], now)
+    elif not retire(repo, releases, now):
+        raise SystemExit("Resolve the reported retention errors.")
 
 
 if __name__ == "__main__":

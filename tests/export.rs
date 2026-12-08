@@ -78,10 +78,10 @@ fn fixture(dir: &Path) {
     );
 }
 
-fn build(dir: &Path, exports: &Path, config: Option<&Path>) -> PathBuf {
+fn build(dir: &Path, exports: &Path, flag: Option<&str>) -> PathBuf {
     fs::create_dir_all(exports).unwrap();
     let mut args = vec![Path::new("build"), dir, exports];
-    args.extend(config);
+    args.extend(flag.map(Path::new));
     let result = cli(&args);
     assert!(
         result.status.success(),
@@ -152,7 +152,7 @@ fn cli_builds_dual_stack_with_asn_fallback_and_is_reproducible() {
 }
 
 #[test]
-fn authorized_enrichment_has_strict_precedence_and_license_scope() {
+fn explicit_local_enrichment_preserves_precedence_and_internal_scope() {
     use std::io::Write as _;
     let work = tempfile::tempdir().unwrap();
     let input = work.path().join("inputs");
@@ -167,7 +167,7 @@ fn authorized_enrichment_has_strict_precedence_and_license_scope() {
     for registry in ["ripencc", "arin", "apnic", "lacnic", "afrinic"] {
         fs::write(
             supplements.join(format!("delegated-{registry}.txt")),
-            format!("{registry}|AL|asn|64512|1|20261208|assigned|opaque\n"),
+            format!("2|{registry}|20261208|1||20261208|+0000\n{registry}|AL|asn|64512|1|20261208|assigned|opaque\n"),
         )
         .unwrap();
     }
@@ -194,30 +194,11 @@ fn authorized_enrichment_has_strict_precedence_and_license_scope() {
         gzip.write_all(data.as_bytes()).unwrap();
         gzip.finish().unwrap();
     }
-    let grant = json!({"authorization":"SYNTHETIC-TEST","distribution":"customers"});
-    let sources = [
-        "ripe_asnames",
-        "ripe_delegated",
-        "arin_delegated",
-        "apnic_delegated",
-        "lacnic_delegated",
-        "afrinic_delegated",
-        "peeringdb",
-        "ripe_whois",
-        "apnic_whois",
-        "afrinic_whois",
-        "verified_isp",
-    ]
-    .into_iter()
-    .map(|id| (id.to_owned(), grant.clone()))
-    .collect::<serde_json::Map<_, _>>();
-    let config = work.path().join("config.json");
-    fs::write(
-        &config,
-        serde_json::to_vec(&json!({"geolite": grant,"sources":sources})).unwrap(),
-    )
-    .unwrap();
-    let x = build(&input, &work.path().join("export"), Some(&config));
+    let x = build(
+        &input,
+        &work.path().join("export"),
+        Some("--local-enrichment"),
+    );
     assert_eq!(lookup(&x, "198.51.100.4").unwrap().label, "Verified A");
     assert_eq!(lookup(&x, "198.51.100.64").unwrap().label, "Verified B");
     assert_eq!(
@@ -245,7 +226,7 @@ fn authorized_enrichment_has_strict_precedence_and_license_scope() {
         Source::AfrinicWhois
     );
     assert!(
-        cli(&[Path::new("verify"), &x, Path::new("customers")])
+        !cli(&[Path::new("verify"), &x, Path::new("customers")])
             .status
             .success()
     );
@@ -254,19 +235,128 @@ fn authorized_enrichment_has_strict_precedence_and_license_scope() {
             .status
             .success()
     );
-    // An enabled missing source or exact-prefix conflict aborts before publication.
-    let outputs = work.path().join("rejected");
-    fs::create_dir(&outputs).unwrap();
+    // A conflicting optional overlay is discarded as a unit.
     fs::write(
         supplements.join("verified-isp.json"),
         br#"[{"prefix":"198.51.100.0/25","isp":"A"},{"prefix":"198.51.100.0/25","isp":"B"}]"#,
     )
     .unwrap();
-    let args = [Path::new("build"), &input, &outputs, &config];
-    assert!(!cli(&args).status.success());
-    fs::remove_file(supplements.join("verified-isp.json")).unwrap();
-    assert!(!cli(&args).status.success());
-    assert_eq!(fs::read_dir(&outputs).unwrap().count(), 0);
+    let without_overlay = build(
+        &input,
+        &work.path().join("fallback"),
+        Some("--local-enrichment"),
+    );
+    assert_eq!(
+        lookup(&without_overlay, "198.51.100.4").unwrap().source,
+        Source::RipeAsnames
+    );
+    assert!(
+        !verify_export(&without_overlay)
+            .unwrap()
+            .sources
+            .contains_key(&Source::VerifiedIsp)
+    );
+
+    fs::write(
+        supplements.join("verified-isp.json"),
+        br#"[{"prefix":"198.51.100.0/25","isp":"Verified A"},{"prefix":"203.0.113.0/24","isp":"Outside"}]"#,
+    )
+    .unwrap();
+    let outside = build(
+        &input,
+        &work.path().join("outside"),
+        Some("--local-enrichment"),
+    );
+    assert_eq!(without_overlay.file_name(), outside.file_name());
+    assert!(
+        !verify_export(&outside)
+            .unwrap()
+            .sources
+            .contains_key(&Source::VerifiedIsp)
+    );
+}
+
+#[test]
+fn public_build_excludes_all_supplements_and_optional_failure_is_atomic() {
+    let work = tempfile::tempdir().unwrap();
+    let input = work.path().join("inputs");
+    fixture(&input);
+    let supplements = input.join("enrichment");
+    fs::create_dir(&supplements).unwrap();
+    fs::write(
+        supplements.join("delegated-apnic.txt"),
+        "2.3|apnic|20261208|2||20261208|+1000\napnic|AL|asn|64512|1||assigned\napnic|JP|asn|64513|1\n",
+    )
+    .unwrap();
+    fs::write(
+        supplements.join("delegated-afrinic.txt"),
+        "2|afrinic|20261208|1||20261208|+0000\nafrinic|ZA|asn|64513|1||allocated\n",
+    )
+    .unwrap();
+    fs::write(
+        supplements.join("ripe-asnames.txt"),
+        "64512 RIPE-SAMPLE - Local only, NL\n",
+    )
+    .unwrap();
+
+    let internal_root = work.path().join("internal");
+    fs::create_dir(&internal_root).unwrap();
+    let result = cli(&[Path::new("build"), &input, &internal_root]);
+    assert!(result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("skipping optional source ApnicDelegated")
+    );
+    let internal = internal_root.join(String::from_utf8(result.stdout).unwrap().trim());
+    let manifest = verify_export(&internal).unwrap();
+    assert!(manifest.sources.contains_key(&Source::AfrinicDelegated));
+    assert!(!manifest.sources.contains_key(&Source::ApnicDelegated));
+    assert!(!manifest.sources.contains_key(&Source::RipeAsnames));
+    let catalog: Catalog =
+        serde_json::from_slice(&fs::read(internal.join(CATALOG_FILE)).unwrap()).unwrap();
+    assert!(catalog.entries[0].registration_country.is_none());
+    assert_eq!(
+        catalog.entries[1]
+            .registration_country
+            .as_ref()
+            .unwrap()
+            .value,
+        "ZA"
+    );
+    assert_eq!(
+        lookup(&internal, "198.51.100.4").unwrap().evidence,
+        Evidence::AsOrganization
+    );
+    assert!(
+        !cli(&[Path::new("verify"), &internal, Path::new("public")])
+            .status
+            .success()
+    );
+
+    let public = build(&input, &work.path().join("public"), Some("--public"));
+    let manifest = verify_export(&public).unwrap();
+    assert_eq!(
+        manifest.sources.keys().copied().collect::<Vec<_>>(),
+        [Source::Geolite2Asn]
+    );
+    assert_eq!(fs::read_dir(&public).unwrap().count(), 6);
+    assert!(
+        cli(&[Path::new("verify"), &public, Path::new("public")])
+            .status
+            .success()
+    );
+    let manifest_path = public.join(MANIFEST_FILE);
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["sources"]["geolite2_asn"]["authorization"] = json!("old-manual-reference");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(
+        verify_export(&public).is_ok(),
+        "runtime format remains compatible"
+    );
+    assert!(
+        !cli(&[Path::new("verify"), &public, Path::new("public")])
+            .status
+            .success()
+    );
 }
 
 #[test]

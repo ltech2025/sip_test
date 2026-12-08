@@ -59,12 +59,6 @@ class Releases(unittest.TestCase):
         self.assertEqual(releases.retirement([last, draft], NOW),
                          ([last["tag_name"], draft["tag_name"]], []))
 
-    def test_current_source_limit_can_shorten_existing_authorizations(self):
-        last = managed("a", 9, NOW + timedelta(days=10))
-        unknown = managed("b", 9, None)
-        self.assertEqual(releases.retirement([last, unknown], NOW, NOW),
-                         ([last["tag_name"], unknown["tag_name"]], []))
-
     def test_retirement_continues_after_a_failed_draft_deletion(self):
         draft = managed("a", 0, NOW, draft=True)
         published = managed("b", 9, NOW)
@@ -75,21 +69,6 @@ class Releases(unittest.TestCase):
             call("release", "delete", draft["tag_name"], "--repo", "org/repo", "--yes"),
             call("release", "delete", published["tag_name"], "--repo", "org/repo", "--yes", "--cleanup-tag"),
         ])
-
-    def test_invalid_repository_cutoff_blocks_publish_but_not_known_expiry(self):
-        expired = managed("a", 9, datetime(2000, 1, 1, tzinfo=timezone.utc))
-        environment = {"GITHUB_REPOSITORY": "org/repo", "GEOIP_PUBLIC_USE_UNTIL": "invalid"}
-        with patch.dict("os.environ", environment), patch.object(releases, "gh") as gh:
-            with patch.object(sys, "argv", ["releases.py", "publish", "generation"]):
-                with self.assertRaisesRegex(SystemExit, "UTC timestamp"):
-                    releases.main()
-            gh.assert_not_called()
-            gh.side_effect = [json.dumps([[expired]]), ""]
-            with patch.object(sys, "argv", ["releases.py", "retire"]), patch("sys.stderr"):
-                with self.assertRaisesRegex(SystemExit, "retention errors"):
-                    releases.main()
-            self.assertEqual(gh.call_args_list[-1],
-                             call("release", "delete", expired["tag_name"], "--repo", "org/repo", "--yes", "--cleanup-tag"))
 
     def test_existing_release_requires_all_digests(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -128,15 +107,13 @@ class Releases(unittest.TestCase):
                 for name, age in zip(releases.ASSETS[:3], [7, 1, 3])
             }}
             (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-            for configured, expected in [(None, 23), (NOW + timedelta(days=4), 4)]:
-                with patch.object(releases, "gh") as gh:
-                    releases.publish("org/repo", [], directory, "commit", NOW, configured)
-                args = gh.call_args.args
-                notes = args[args.index("--notes") + 1]
-                self.assertEqual(releases.use_until({"body": notes}), NOW + timedelta(days=expected))
-            with patch.object(releases, "gh") as gh, self.assertRaisesRegex(SystemExit, "safe window"):
-                releases.publish("org/repo", [], directory, "commit", NOW, NOW + timedelta(hours=23))
-            gh.assert_not_called()
+            with patch.object(releases, "gh") as gh:
+                releases.publish("org/repo", [], directory, "commit", NOW)
+            args = gh.call_args.args
+            notes = args[args.index("--notes") + 1]
+            self.assertIn("GeoLite Data created by MaxMind", notes)
+            self.assertIn("blob/commit/SOURCES.md", notes)
+            self.assertEqual(releases.use_until({"body": notes}), NOW + timedelta(days=23))
 
 
 if __name__ == "__main__":

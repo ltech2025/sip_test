@@ -54,7 +54,7 @@ pub enum Distribution {
 #[serde(deny_unknown_fields)]
 pub struct SourceEvidence {
     pub sha256: String,
-    /// A reference to the operator's authorization record, never the secret or agreement text.
+    /// Source policy identifier or a legacy authorization reference. Contains no secrets.
     pub authorization: String,
     pub distribution: Distribution,
 }
