@@ -1,0 +1,107 @@
+name: Build STREAMERA GeoIP
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the validated generation if public distribution is enabled
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: streamera-geoip
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo +1.100.0 test --locked --workspace
+          python3 -B -m unittest discover -s tests -p 'test_releases.py'
+
+  dataset:
+    needs: qualify
+    if: vars.GEOIP_ACQUIRE_ENABLED == 'true' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: geoip-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the locked builder
+        run: |
+          work="$RUNNER_TEMP/streamera-geoip"
+          printf 'GEOIP_WORK=%s\n' "$work" >> "$GITHUB_ENV"
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo +1.100.0 build --locked --release
+          mkdir -m 0700 "$work"
+          mkdir -m 0700 "$work/exports"
+      - name: Acquire authorized inputs
+        env:
+          MAXMIND_ACCOUNT_ID: ${{ secrets.MAXMIND_ACCOUNT_ID }}
+          MAXMIND_LICENSE_KEY: ${{ secrets.MAXMIND_LICENSE_KEY }}
+        run: |
+          config=()
+          if [[ -f geoip-sources.json ]]; then config+=(geoip-sources.json); fi
+          ulimit -v 3145728
+          ulimit -f 1048576
+          timeout 25m target/release/streamera-geoip-builder acquire "$GEOIP_WORK/inputs" "${config[@]}"
+      - name: Generate and verify the complete dataset
+        id: export
+        run: |
+          config=()
+          if [[ -f geoip-sources.json ]]; then config+=(geoip-sources.json); fi
+          ulimit -v 3145728
+          ulimit -f 1048576
+          generation=$(timeout 8m target/release/streamera-geoip-builder build \
+            "$GEOIP_WORK/inputs" "$GEOIP_WORK/exports" "${config[@]}")
+          [[ "$generation" =~ ^[a-f0-9]{64}$ ]]
+          export_dir="$GEOIP_WORK/exports/$generation"
+          [[ "$(timeout 4m target/release/streamera-geoip-builder verify "$export_dir")" == "$generation" ]]
+          printf 'generation=%s\n' "$generation" >> "$GITHUB_OUTPUT"
+      - name: Publish an authorized, complete generation
+        if: vars.GEOIP_PUBLICATION_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GENERATION: ${{ steps.export.outputs.generation }}
+          GEOIP_PUBLIC_USE_UNTIL: ${{ vars.GEOIP_PUBLIC_USE_UNTIL }}
+        run: |
+          export_dir="$GEOIP_WORK/exports/$GENERATION"
+          [[ "$(timeout 4m target/release/streamera-geoip-builder verify "$export_dir" public)" == "$GENERATION" ]]
+          python3 scripts/releases.py publish "$export_dir"
+      - name: Remove local dataset copies
+        if: always()
+        run: |
+          [[ -n "$RUNNER_TEMP" && "$RUNNER_TEMP" != / ]]
+          rm -rf -- "$RUNNER_TEMP/streamera-geoip"
+
+  retire:
+    # Retention continues when builds fail or when publication is disabled.
+    if: vars.GEOIP_RETENTION_ENABLED == 'true' && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: geoip-retention
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GEOIP_PUBLIC_USE_UNTIL: ${{ vars.GEOIP_PUBLIC_USE_UNTIL }}
+        run: python3 scripts/releases.py retire

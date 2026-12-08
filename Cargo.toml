@@ -1,0 +1,25 @@
+[workspace]
+members = ["format"]
+resolver = "3"
+
+[package]
+name = "streamera-geoip-builder"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+flate2 = "1"
+ipnet = "2"
+maxminddb = "=0.33.0"
+mmdb-writer = "=0.1.0"
+reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+streamera-geoip-format = { path = "format" }
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
