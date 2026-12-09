@@ -9,6 +9,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
 
 ASSETS = (
@@ -62,19 +63,28 @@ def use_until(release):
         return None
 
 
-def asset_inventory(release):
+def uploaded_assets(release):
     assets = release.get("assets", [])
-    if len(assets) != len(ASSETS):
-        return {}
     inventory = {
         item["name"]: item["digest"]
         for item in assets
-        if item.get("state") == "uploaded" and ASSET_DIGEST.fullmatch(item.get("digest") or "")
+        if item.get("name") in ASSETS and item.get("state") == "uploaded"
+        and ASSET_DIGEST.fullmatch(item.get("digest") or "")
     }
+    if len(inventory) != len(assets):
+        raise ValueError("Unexpected, duplicate or unverified release assets.")
+    return inventory
+
+
+def asset_inventory(release):
+    try:
+        inventory = uploaded_assets(release)
+    except ValueError:
+        return {}
     return inventory if inventory.keys() == set(ASSETS) else {}
 
 
-def matches(release, directory):
+def local_digests(directory):
     expected = {}
     for name in ASSETS:
         digest = hashlib.sha256()
@@ -82,7 +92,22 @@ def matches(release, directory):
             for chunk in iter(lambda: asset.read(1024 * 1024), b""):
                 digest.update(chunk)
         expected[name] = "sha256:" + digest.hexdigest()
-    return asset_inventory(release) == expected
+    return expected
+
+
+def immutable_actions_release(release):
+    return release.get("immutable") is True and release.get("author", {}).get("login") == "github-actions[bot]"
+
+
+def exact_tag_ref(repo, tag):
+    refs = json.loads(gh("api", f"repos/{repo}/git/matching-refs/tags/{tag}"))
+    return next((item["object"] for item in refs if item["ref"] == f"refs/tags/{tag}"), None)
+
+
+def release_identity(release, tag, commit, deadline):
+    return (release["tag_name"] == tag and release["name"] == tag and release["target_commitish"] == commit
+            and not release.get("prerelease") and release.get("author", {}).get("login") == "github-actions[bot]"
+            and use_until(release) == deadline)
 
 
 def retirement(releases, now):
@@ -104,11 +129,12 @@ def retirement(releases, now):
             continue
         published = release.get("published_at")
         if not release["draft"] and not release.get("prerelease") and published:
-            candidates.append((parse_utc(published), tag, bool(asset_inventory(release))))
-    usable = [(published, tag) for published, tag, complete in candidates if complete]
+            candidates.append((immutable_actions_release(release), parse_utc(published), tag,
+                               bool(asset_inventory(release))))
+    usable = [(immutable, published, tag) for immutable, published, tag, complete in candidates if complete]
     if usable:
-        _, protected = max(usable)
-        withdraw.extend(tag for published, tag, _ in candidates if published <= cutoff and tag != protected)
+        _, _, protected = max(usable)
+        withdraw.extend(tag for _, published, tag, _ in candidates if published <= cutoff and tag != protected)
     return withdraw, missing_deadlines
 
 
@@ -121,13 +147,15 @@ def publish(repo, releases, directory, commit, now):
         raise SystemExit("A required upstream edition is outside the publication freshness window.")
     deadline = min(upstream_build_dates(manifest)) + MAX_GEOLITE_USE_AGE
     current = next((release for release in releases if release["tag_name"] == tag), None)
-    if current:
-        if current["draft"] or not matches(current, directory):
-            raise SystemExit("Existing release inventory differs or is still a draft.")
+    expected = local_digests(directory)
+    if current and not current["draft"]:
+        if current.get("prerelease") or asset_inventory(current) != expected:
+            raise SystemExit("Existing published release does not match the complete dataset.")
         existing_limit = use_until(current)
         if existing_limit is None or not now + RETIREMENT_LEAD < existing_limit <= deadline:
             raise SystemExit("Existing release has no valid data use deadline.")
-        print(f"Generation {tag} already has the complete validated inventory.")
+        status = "immutable Actions release" if immutable_actions_release(current) else "existing release outside unattended policy"
+        print(f"Generation {tag} is unchanged ({status}).")
         return
     notes = (
         "This product includes GeoLite Data created by MaxMind, available from https://www.maxmind.com.\n\n"
@@ -136,17 +164,48 @@ def publish(repo, releases, directory, commit, now):
         f"(https://github.com/{repo}/blob/{commit}/SOURCES.md) and the source digests in manifest.json.\n\n"
         f"{USE_UNTIL}{deadline.strftime(UTC_FORMAT)}"
     )
-    gh("release", "create", tag, "--repo", repo, "--target", commit, "--title", tag,
-       "--notes", notes, "--latest",
-       *(str(directory / name) for name in ASSETS))
+    if current is None:
+        if exact_tag_ref(repo, tag) is not None:
+            raise SystemExit("Generation tag already exists without a release. Preserve the tag and wait for new data.")
+        current = json.loads(gh("api", "--method", "POST", f"repos/{repo}/releases",
+                                "-f", f"tag_name={tag}", "-f", f"target_commitish={commit}",
+                                "-f", f"name={tag}", "-f", f"body={notes}", "-F", "draft=true"))
+    release_path = f"repos/{repo}/releases/{current['id']}"
+    if not current["draft"] or not release_identity(current, tag, commit, deadline):
+        raise SystemExit("Draft identity or permitted-use deadline differs from the validated generation.")
+    inventory = uploaded_assets(current)
+    if any(expected[name] != digest for name, digest in inventory.items()):
+        raise SystemExit("Existing draft asset differs. Preserve the draft for review.")
+    for name in ASSETS:
+        if name not in inventory:
+            upload = f"https://uploads.github.com/{release_path}/assets?{urlencode({'name': name})}"
+            gh("api", "--method", "POST", upload, "--input", str(directory / name),
+               "-H", "Content-Type: application/octet-stream")
+    draft = json.loads(gh("api", release_path))
+    if not draft["draft"] or not release_identity(draft, tag, commit, deadline) or asset_inventory(draft) != expected:
+        raise SystemExit("Draft lacks the complete verified asset inventory.")
+    target = exact_tag_ref(repo, tag)
+    if target is not None and (target.get("type"), target.get("sha")) != ("commit", commit):
+        raise SystemExit("Generation tag points to a different commit. Preserve the draft for review.")
+    published = json.loads(gh("api", "--method", "PATCH", release_path,
+                              "-F", "draft=false", "-f", "make_latest=false"))
+    target = exact_tag_ref(repo, tag) or {}
+    if (published["draft"] or not release_identity(published, tag, commit, deadline)
+            or not immutable_actions_release(published) or asset_inventory(published) != expected
+            or (target.get("type"), target.get("sha")) != ("commit", commit)):
+        if not published["draft"] and published["id"] == current["id"]:
+            gh("api", "--method", "DELETE", release_path)
+        raise SystemExit("Published release failed immutable Actions identity or asset verification.")
+    gh("api", "--method", "PATCH", release_path, "-f", "make_latest=true")
+    print(f"Published immutable Actions release {tag} with six verified assets.")
 
 
 def retire(repo, releases, now):
     tags, missing_deadlines = retirement(releases, now)
-    drafts = {release["tag_name"] for release in releases if release["draft"]}
+    preserve_tags = {release["tag_name"] for release in releases if release["draft"] or release.get("immutable")}
     failed = []
     for tag in tags:
-        cleanup = () if tag in drafts else ("--cleanup-tag",)
+        cleanup = () if tag in preserve_tags else ("--cleanup-tag",)
         try:
             gh("release", "delete", tag, "--repo", repo, "--yes", *cleanup)
         except subprocess.CalledProcessError:
